@@ -36,7 +36,7 @@ pieces work.
 
 ## Ideas
 
-- STEP import / export via an optional B-rep backend.
+- STEP *export* (and exact B-rep editing of imported STEP parts) via an optional B-rep backend.
 - Variable-radius fillets, and fillets on edges between curved faces with setbacks.
 - Sketch dimensions with leader lines; box selection in the sketcher.
-- Assemblies with mates; multi-body export as separate files.
+- Assembly mates (coincident / concentric constraints between parts); multi-body export as separate files.

@@ -7,6 +7,8 @@ import { exportMeshes, sketchToDXF, sketchToSVG } from '../core/export.js';
 import { evaluate, isValidName } from '../core/expr.js';
 import { frameMatrix } from '../core/vec.js';
 import { topology, edgeChains, selectChains, distToChain } from '../core/edges.js';
+import { preloadImports, formatOf, IMPORT_EXTENSIONS, resolvePath } from '../core/importers.js';
+import { interference } from '../core/assembly.js';
 import { Viewport, THREE } from './viewport.js';
 import { Sketcher, fmt } from './sketcher.js';
 import { Inspector, FEATURE_ICONS, FEATURE_LABELS, h } from './inspector.js';
@@ -26,11 +28,13 @@ class App {
     this.selected = null;   // feature id being edited
     this.pick = null;       // picking mode {type, ...}
     this.polygonSides = 6;
+    this.importCache = new Map(); // parsed imported files (shared across rebuilds)
     this.examples = ['enclosure.js', 'bracket.js', 'flange.js', 'spring.js', 'bottle.js'];
     this.server = false;
     this.wireUI();
     this.doc = EMPTY();
     await this.connect();
+    this.fitAfterImports = true; // the first view fit waits for imported files
     this.rebuild();
     this.vp.view('iso');
     requestAnimationFrame(() => this.vp.view('iso')); // again once layout has settled
@@ -68,6 +72,7 @@ class App {
     this.doc.features ||= [];
     if (this.selected && !this.doc.features.some((f) => f.id === this.selected)) this.selected = null;
     if (this.sketcher.active && !this.doc.features.some((f) => f.id === this.sketcher.id)) this.sketcher.exit();
+    if (fit) this.fitAfterImports = true;
     this.rebuild();
     if (fit) this.vp.view('iso');
     this.refreshInspector();
@@ -78,12 +83,12 @@ class App {
     const t0 = performance.now();
     const old = this.R;
     let R;
-    try { R = rebuildSync(this.wasm, this.doc, { stopAt: this.rollback }); } catch (e) { console.error(e); this.toast(e.message, 'err'); return; }
+    try { R = rebuildSync(this.wasm, this.doc, { stopAt: this.rollback, imports: this.importCache }); } catch (e) { console.error(e); this.toast(e.message, 'err'); return; }
     this.R = R;
     this.lastBuildMs = performance.now() - t0;
     const editing = this.selected && this.doc.features.find((f) => f.id === this.selected);
     const bodies = [...R.bodies.values()];
-    this.vp.setBodies(bodies, { highlight: editing?.target || (editing && R.features.get(editing.id)?.targets?.[0]) });
+    this.vp.setBodies(bodies, { highlight: editing?.target || (editing && R.features.get(editing.id)?.targets?.[0]), refs: [...R.refs.values()] });
     const planeFrames = new Map();
     for (const f of this.doc.features) if (f.type === 'plane' && !f.hidden && R.frames.has(f.id)) planeFrames.set(f.id, R.frames.get(f.id));
     this.vp.setDatums(planeFrames, this.selected);
@@ -107,6 +112,91 @@ class App {
     if (this.sketcher.active) this.sketcher.render();
     else this.updateStatus();
     old?.dispose();
+    this.loadImportsIfNeeded();
+  }
+
+  // Imported files are loaded asynchronously; rebuild again once they are in the cache.
+  loadImportsIfNeeded() {
+    const pending = [...this.R.features.values()].some((st) => st.error && /is not loaded/.test(st.error));
+    if (!pending || this.importsLoading) return;
+    this.importsLoading = true;
+    this.setStatusLeft('<span class="warn">loading imported files…</span>');
+    preloadImports(this.doc, { cache: this.importCache, tolerance: this.doc.settings?.tolerance, loadFile: (p) => this.loadFile(p) })
+      .then(() => {
+        this.importsLoading = false;
+        this.rebuild();
+        this.refreshInspector();
+        if (this.fitAfterImports) { this.fitAfterImports = false; this.vp.view('iso'); }
+      })
+      .catch((e) => { this.importsLoading = false; this.toast(e.message, 'err'); });
+  }
+
+  async loadFile(p) {
+    if (!this.server) throw new Error('Imported files need the LazyCAD server (npm start) unless they are embedded');
+    const r = await fetch(`/files/${p.split('/').map(encodeURIComponent).join('/')}`);
+    if (!r.ok) throw new Error(`Could not read "${p}" (${r.status})`);
+    return new Uint8Array(await r.arrayBuffer());
+  }
+
+  // ---- importing models (STEP / IGES / STL / OBJ / 3MF / other LazyCAD documents) ----
+  async importFiles(files, into) {
+    for (const file of files) {
+      try {
+        const fmt = formatOf(file.name);
+        let ref, format;
+        if (this.server) {
+          const r = await fetch(`/api/files?name=${encodeURIComponent(file.name)}`, { method: 'PUT', body: file });
+          const j = await r.json();
+          if (!j.ok) throw new Error(j.error || 'upload failed');
+          ref = j.path;
+        } else {
+          if (file.size > 15e6) throw new Error('Start the LazyCAD server (npm start) to import files over 15 MB');
+          ref = await new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.onerror = rej; fr.readAsDataURL(file); });
+          format = fmt;
+        }
+        if (into) { // replace the file of an existing import feature
+          this.snapshot(); into.file = ref; if (format) into.format = format; else delete into.format; this.changed();
+          continue;
+        }
+        const base = file.name.replace(/\.cad\.json$|\.[^.]+$/i, '').replace(/[^\w-]+/g, '_').replace(/^(\d)/, '_$1') || 'import';
+        let id = base, n = 2;
+        while (this.doc.features.some((x) => x.id === id)) id = `${base}_${n++}`;
+        const f = { id, type: 'import', file: ref };
+        if (format) f.format = format;
+        if (fmt === 'stl' || fmt === 'obj') f.units = 'mm';
+        this.addFeature(f);
+        this.toast(`Imported ${file.name}`, 'ok');
+      } catch (e) { this.toast(`${file.name}: ${e.message}`, 'err'); }
+    }
+  }
+
+  pickImportFile(into) {
+    const inp = document.getElementById('import-input');
+    inp.onchange = () => { const files = [...inp.files]; inp.value = ''; this.importFiles(files, into); };
+    inp.click();
+  }
+
+  // Interference / clearance check across visible bodies, with the overlaps drawn in red.
+  checkInterference(clearance = 0) {
+    this.vp.helperGroup.clear();
+    const res = interference(this.R, { clearance, keep: true });
+    for (const o of res.overlaps) {
+      const mesh = o.solid.getMesh();
+      const np = mesh.numProp, V = mesh.vertProperties, T = mesh.triVerts;
+      const pos = new Float32Array(T.length * 3);
+      for (let i = 0; i < T.length; i++) pos.set([V[T[i] * np], V[T[i] * np + 1], V[T[i] * np + 2]], i * 3);
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      const m = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color: 0xff2020, depthTest: false, transparent: true, opacity: 0.8 }));
+      m.renderOrder = 40;
+      this.vp.helperGroup.add(m);
+      o.solid.delete();
+      delete o.solid;
+    }
+    this.vp.dirty();
+    this.lastInterference = { ...res, clearance };
+    this.refreshInspector();
+    return res;
   }
 
   updateStatus() {
@@ -211,15 +301,38 @@ class App {
   renderBodies() {
     const box = document.getElementById('bodies');
     box.innerHTML = '';
-    for (const b of this.R?.bodies.values() || []) {
-      let vol = '';
-      try { vol = `${fmt(b.manifold.volume())} mm³`; } catch { /* */ }
-      box.append(h('div', { class: 'body-row' },
-        h('input', { type: 'checkbox', checked: b.visible, title: 'Visible (also controls export)', onchange: (e) => this.setBodyMeta(b.id, { visible: e.target.checked ? undefined : false }) }),
-        h('input', { type: 'color', value: b.color, onchange: (e) => this.setBodyMeta(b.id, { color: e.target.value }) }),
-        h('span', { class: 'name' }, b.name), h('span', { class: 'meta' }, vol)));
+    this.collapsedGroups ||= new Set();
+    const rows = [
+      ...[...(this.R?.bodies.values() || [])].map((b) => ({ id: b.id, name: b.name, color: b.color, visible: b.visible, meta: (() => { try { return `${fmt(b.manifold.volume())} mm³`; } catch { return ''; } })() })),
+      ...[...(this.R?.refs.values() || [])].map((r) => ({ id: r.id, name: r.name, color: r.color, visible: r.visible, meta: 'ref mesh', ref: true })),
+    ];
+    const row = (b, indent) => h('div', { class: 'body-row', style: indent ? 'padding-left:14px' : '', title: b.ref ? 'Reference mesh (imported, not a closed solid): view, measure and sketch on it; no booleans or export' : '' },
+      h('input', { type: 'checkbox', checked: b.visible, title: 'Visible (also controls export)', onchange: (e) => this.setBodyMeta(b.id, { visible: e.target.checked ? undefined : false }) }),
+      h('input', { type: 'color', value: b.color, onchange: (e) => this.setBodyMeta(b.id, { color: e.target.value }) }),
+      h('span', { class: 'name' }, indent ? b.name.slice(b.name.indexOf('/') + 1) : b.name), h('span', { class: 'meta' }, b.meta));
+    // parts of multi-part imports are grouped under "<import id>/"
+    const groups = new Map();
+    for (const b of rows) {
+      const g = b.id.includes('/') ? b.id.slice(0, b.id.indexOf('/')) : null;
+      if (!groups.has(g ?? `#${b.id}`)) groups.set(g ?? `#${b.id}`, []);
+      groups.get(g ?? `#${b.id}`).push(b);
     }
-    if (!this.R?.bodies.size) box.append(h('div', { class: 'hint-inline' }, 'No bodies yet'));
+    for (const [g, list] of groups) {
+      if (g.startsWith('#')) { box.append(row(list[0], false)); continue; }
+      const open = !this.collapsedGroups.has(g);
+      const allOn = list.every((b) => b.visible);
+      box.append(h('div', { class: 'body-row', style: 'font-weight:600' },
+        h('input', { type: 'checkbox', checked: allOn, title: 'Show / hide all parts', onchange: (e) => {
+          this.snapshot();
+          this.doc.bodies ||= {};
+          for (const b of list) { const m = { ...(this.doc.bodies[b.id] || {}) }; if (e.target.checked) delete m.visible; else m.visible = false; if (Object.keys(m).length) this.doc.bodies[b.id] = m; else delete this.doc.bodies[b.id]; }
+          this.changed();
+        } }),
+        h('span', { class: 'name', style: 'cursor:pointer', onclick: () => { open ? this.collapsedGroups.add(g) : this.collapsedGroups.delete(g); this.renderBodies(); } }, `${open ? '▾' : '▸'} ${g}`),
+        h('span', { class: 'meta' }, `${list.length} parts`)));
+      if (open) list.forEach((b) => box.append(row(b, true)));
+    }
+    if (!rows.length) box.append(h('div', { class: 'hint-inline' }, 'No bodies yet'));
   }
 
   setBodyMeta(id, meta) {
@@ -351,6 +464,10 @@ class App {
     this.rebuild();
   }
 
+  startMove2pt(f) {
+    this.setPick({ type: 'move2pt', feature: f.id }, 'Click a point on the part to move (vertices snap). Esc cancels.');
+  }
+
   startEdgePick(f) {
     this.setPick({ type: 'edges', feature: f.id }, 'Click edges to add/remove them (the body is shown before this feature). Esc when done.');
     this.rollbackBefore(f);
@@ -447,7 +564,7 @@ class App {
       if (this.sketcher.active) return;
       const hit = this.vp.pickBody(ev);
       if (hit) {
-        const owner = this.R.bodies.get(hit.body)?.feature;
+        const owner = this.R.bodies.get(hit.body)?.feature ?? this.R.refs.get(hit.body)?.feature;
         this.setStatusRight(`body ${hit.body} · face normal [${hit.normal.map((v) => fmt(v)).join(', ')}] · at [${hit.point.map(fmt).join(', ')}]`);
         if (owner && owner !== this.selected) this.selectFeature(owner);
       }
@@ -526,6 +643,20 @@ class App {
       this.refreshInspector();
       return;
     }
+    if (p.type === 'move2pt') {
+      const hit = this.vp.pickBody(ev);
+      const pt = this.vp.pickVertex(ev, 12) || hit?.point;
+      if (!pt) return;
+      if (!p.from) { p.from = pt; p.a = pt; this.setHint('Now click the point it should move to (vertices snap). Esc cancels.'); this.drawMeasure(); return; }
+      const f = this.doc.features.find((x) => x.id === p.feature);
+      const d = pt.map((v, i) => v - p.from[i]);
+      const at = (f.at || [0, 0, 0]).map((v, i) => { const n = Number(v); return Number.isFinite(n) ? r4(n + d[i]) : `${v} + ${r4(d[i])}`; });
+      this.snapshot(); f.at = at; this.changed();
+      this.endPick();
+      this.refreshInspector();
+      this.toast(`Moved by [${d.map(fmt).join(', ')}]`, 'ok');
+      return;
+    }
     if (p.type === 'measure') {
       const hit = this.vp.pickBody(ev);
       const v = this.vp.pickVertex(ev, 12);
@@ -591,6 +722,7 @@ class App {
     switch (cmd) {
       case 'new': if (confirm('Start a new empty document? (Undo can bring it back)')) { this.sketcher.exit(); this.selected = null; this.loadDoc(EMPTY()); this.save(); } break;
       case 'open': document.getElementById('file-input').click(); break;
+      case 'import': this.pickImportFile(); break;
       case 'save': download(`${(d.name || 'model').replace(/\W+/g, '_')}.cad.json`, JSON.stringify(d, null, 2), 'application/json'); break;
       case 'undo': this.undo(); break;
       case 'redo': this.redo(); break;
@@ -766,6 +898,15 @@ class App {
       if (v === 'ortho') { this.vp.setOrtho(this.vp.camera !== this.vp.ortho); b.classList.toggle('active', this.vp.camera === this.vp.ortho); return; }
       this.vp.view(v, this.sketcher.frame);
     }));
+    const vpEl = document.getElementById('viewport');
+    vpEl.addEventListener('dragover', (e) => { e.preventDefault(); vpEl.classList.add('drop'); });
+    vpEl.addEventListener('dragleave', () => vpEl.classList.remove('drop'));
+    vpEl.addEventListener('drop', (e) => {
+      e.preventDefault();
+      vpEl.classList.remove('drop');
+      const files = [...(e.dataTransfer?.files || [])];
+      if (files.length) this.importFiles(files);
+    });
     document.getElementById('file-input').addEventListener('change', async (e) => {
       const file = e.target.files[0];
       if (!file) return;

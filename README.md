@@ -60,6 +60,15 @@ the script, builds it, checks the measurements and the rendered views, and hands
   **split by plane**.
 - Every solid feature can create a new body, or join, cut or intersect an existing one.
 
+**Existing models and assemblies**
+- **Import STEP / IGES / BREP, STL, OBJ and 3MF.** Use the Import button, drag and drop, a script or
+  the CLI. Parts become real bodies you can measure, sketch on, cut, fillet and shell.
+- STEP assemblies keep their part names and colours, and unit conversion is automatic.
+- Meshes that aren't closed solids, such as scans, come in as measurable reference meshes.
+- Import other LazyCAD documents as **parametric components**, with per-copy parameter overrides.
+- Place parts by position and rotation, or with a point-to-point move. An **interference check**
+  separates real collisions, touching or line-to-line contacts, and clearance violations.
+
 **Parametric workflow**
 - Named parameters with formulas (`wall = 2`, `inner = width - 2*wall`, `1in`, `sqrt(a^2+b^2)`).
 - A feature timeline with edit, suppress, reorder and delete, plus undo / redo. Any feature can also be
@@ -98,6 +107,8 @@ Build a model from the command line (the open browser tab updates live):
 node cli/cad.mjs build examples/enclosure.js --png preview.png --3mf enclosure.3mf
 node cli/cad.mjs set wall=3 H=40          # change parameters and rebuild
 node cli/cad.mjs info                     # parameters, timeline, sketch status, exact measurements
+node cli/cad.mjs import housing.step      # bring in an existing part or assembly
+node cli/cad.mjs interference --clearance 0.5
 npm test                                  # run the test suite
 ```
 
@@ -156,4 +167,6 @@ LazyCAD models solids as exact triangle meshes using the
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The optional STEP / IGES reader
+[occt-import-js](https://github.com/kovacsv/occt-import-js) (OpenCascade) is a separate npm dependency
+licensed under LGPL-2.1. It is only loaded when such a file is imported.

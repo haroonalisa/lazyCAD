@@ -44,6 +44,7 @@ export default (cad) => { ... }     // cad is a Builder; may also return a plain
 | `cad.revolve(sketch, opts)`, `cad.sweep(sketch, opts)`, `cad.loft([sketches or {sketch, profile}], opts)` | feature id |
 | `cad.box(opts)`, `cad.cylinder(opts)`, `cad.cone(opts)`, `cad.sphere(opts)`, `cad.torus(opts)` | feature id |
 | `cad.fillet(opts)`, `cad.chamfer(opts)`, `cad.shell(opts)` | feature id |
+| `cad.import(opts)` | feature id (STEP / IGES / BREP / STL / OBJ / 3MF / `.cad.json` component) |
 | `cad.pattern(opts)`, `cad.mirror(opts)`, `cad.transform(opts)`, `cad.boolean(opts)`, `cad.split(opts)`, `cad.deleteBodies(...ids)` | feature id |
 | `cad.body(id, {color, visible, name})` | display meta |
 | `cad.feature(id)` → the feature object (mutable), `cad.remove(id)`, `cad.toJSON()` | |
@@ -192,6 +193,44 @@ arrive at the last section along its normal; `steps` = interpolated rings per sp
 - `cylinder`: `r` or `d`, `h`, optional `r2`/`d2` (top) — along +Z; `cone`: same with `r2` default 0
 - `sphere`: `r` or `d` (centred); `torus`: `R` (major), `r` (minor), around Z
 
+## Importing models and components
+
+**import** `{ file, format?, units?, scale?, origin?, rotate?, at?, parts?, merge?, params?, mode?, target?, body? }`
+
+| Option | Meaning |
+|---|---|
+| `file` | Path relative to the document's folder (`models/` for the live document), e.g. `imports/part.step`; absolute paths and `data:` URIs also work |
+| `format` | `step` · `iges` · `brep` · `stl` · `obj` · `3mf` · `lazycad` — inferred from the extension (`.step .stp .iges .igs .brep .brp .stl .obj .3mf .cad.json .json`); required for `data:` URIs |
+| `units` | STL / OBJ only (they carry no units): `mm` (default), `cm`, `m`, `in`, `ft`. STEP / IGES / 3MF are converted to mm automatically |
+| `scale` | Extra uniform scale factor |
+| `origin` | Which point of the imported geometry goes to `at`: `file` (default, coordinates as stored), `center` (bounding-box centre), `bottom` (centre of the bounding box's bottom face), `corner` (minimum corner) |
+| `rotate`, `at` | Rotation (degrees about X, then Y, then Z) and position, applied after `origin` |
+| `parts` | Subset of parts by index (`[0, 3]`) or name (`['plate']`); default all |
+| `merge` | Union all parts into one body (default: one body per part) |
+| `params` | For `.cad.json` components: parameter overrides, e.g. `{ w: 80, t: '2*wall' }` (evaluated in this document) |
+| `mode`, `target`, `body` | As for solid features. `new` (default) creates bodies; `add` / `cut` / `intersect` use the imported geometry as a tool on `target` |
+
+Bodies created: a single part → `body` (default: the feature id); several parts → `<body>/<part
+name>` (duplicate names get `_2`, `_3` …; STEP colours are kept). Parts whose mesh is not a closed,
+consistently oriented solid become **reference meshes** (listed separately in reports, drawn
+translucent): they can be viewed, measured and used for face sketch planes, but take no part in
+booleans or exports. STEP / IGES are tessellated with the document tolerance (≤ 0.3 rad between
+facets, so curved faces never read as edges and fillets work on imported parts).
+
+A LazyCAD component is rebuilt with its own timeline (and its own imports, relative to its folder),
+then its visible bodies are placed; changing `params` re-runs it parametrically.
+
+Builder: `cad.import(opts)` (alias `cad.importModel`), or `cad.import('imports/x.step')`.
+
+## Assembly checks
+
+`interference(R, { clearance, contactDepth, bodies })` (in `core/assembly.js`, CLI `interference`,
+app *Assembly check*) tests every pair of visible bodies:
+- **interference**: overlapping volume with average depth (2·volume / area) ≥ `contactDepth`
+  (default 0.05 mm) — reported with volume, depth and the overlap's bounding box;
+- **contacts**: touching faces and line-to-line fits (faceted cylinders in holes overlap by microns);
+- **near**: separate bodies closer than `clearance`.
+
 ## Edge and face operations
 
 **fillet** `{ body?, edges, radius, angle? }` · **chamfer** `{ body?, edges, distance, distance2? }`
@@ -247,15 +286,22 @@ node cli/cad.mjs section [doc] --axis x|y|z --at value [--body id] [--svg f.svg]
 node cli/cad.mjs sketch [doc] --sketch id --out f.(dxf|svg) [--construction]
 node cli/cad.mjs edges [doc] [--body id] [--json]
 node cli/cad.mjs faces [doc] [--body id] [--min-area a] [--all] [--json]
+node cli/cad.mjs import <file> [--doc d] [--id x] [--units u] [--scale s] [--at x,y,z] [--rotate rx,ry,rz]
+                    [--origin file|center|bottom|corner] [--mode m] [--target body] [--merge] [--param k=v]...
+node cli/cad.mjs interference [doc] [--clearance mm] [--contact mm] [--body a,b,...] [--json]
 node cli/cad.mjs history
 ```
+`import` copies the file into `imports/` next to the document (unless it is already inside the
+document's folder), appends an import feature, rebuilds, saves and reports. `interference` exits
+with code 3 when bodies interfere.
 `--tolerance mm` works on every command; `export` and `build --stl/--obj/--3mf` default to
 `settings.exportTolerance` or 0.002 mm.
 
 `--json` reports include per feature `{id, type, ok, error?, warnings?, bodies?}`, per sketch
 `{dof, fullyConstrained, solved, underconstrainedPoints, unsatisfied, loops:[{id, area}], plane}`,
-per body `{volume, surfaceArea, bbox:{min,max,size}, centroid, genus, components, cavities, triangles}`;
-fillet/chamfer features also report `edges` (number of edge chains affected).
+per body `{volume, surfaceArea, bbox:{min,max,size}, centroid, genus, components, cavities, triangles, feature}`;
+fillet/chamfer features also report `edges` (number of edge chains affected); import features report
+`parts: [{index, name, body, solid}]`; `references` lists reference meshes with their bounding boxes.
 
 ## Browser automation (`window.cad` in the app)
 
@@ -266,5 +312,7 @@ fillet/chamfer features also report `edges` (number of edge chains affected).
 ## HTTP API (server.mjs, default port 8777)
 
 `GET /api/health` → `{ok, clients, doc, version}` · `GET /api/doc` · `PUT /api/doc` (JSON body;
-saved and pushed to all tabs) · `GET /api/events` (SSE: `{type:'doc', doc, source}`).
+saved and pushed to all tabs) · `GET /api/events` (SSE: `{type:'doc', doc, source}`) ·
+`PUT /api/files?name=part.step` (raw body, ≤ 200 MB; saved to `imports/` next to the document,
+returns `{path}`) · `GET /files/<path>` (files relative to the document's folder).
 Options: `node server.mjs --port 8777 --doc path/to/file.cad.json` (env `LAZYCAD_PORT`).

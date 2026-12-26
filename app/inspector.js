@@ -3,16 +3,17 @@
 import { evaluate } from '../core/expr.js';
 import { bodyStats } from '../core/kernel.js';
 import { fmt } from './sketcher.js';
+import { formatOf, resolvePath } from '../core/importers.js';
 
 const SOLID_TYPES = new Set(['extrude', 'revolve', 'sweep', 'loft', 'primitive']);
 const MODES = [['new', 'New body'], ['add', 'Join (add)'], ['cut', 'Cut (subtract)'], ['intersect', 'Intersect']];
 
 export const FEATURE_LABELS = {
-  plane: 'Plane', sketch: 'Sketch', extrude: 'Extrude', revolve: 'Revolve', sweep: 'Sweep', loft: 'Loft',
+  plane: 'Plane', sketch: 'Sketch', import: 'Import', extrude: 'Extrude', revolve: 'Revolve', sweep: 'Sweep', loft: 'Loft',
   primitive: 'Solid', fillet: 'Fillet', chamfer: 'Chamfer', shell: 'Shell', pattern: 'Pattern', mirror: 'Mirror', transform: 'Move/Rotate', boolean: 'Boolean', split: 'Split', delete: 'Delete bodies',
 };
 export const FEATURE_ICONS = {
-  plane: '▱', sketch: '✎', extrude: '⬆', revolve: '↻', sweep: '〰', loft: '⧖', primitive: '■', fillet: '◜', chamfer: '◸', shell: '▢', pattern: '⁂', mirror: '⇋',
+  plane: '▱', sketch: '✎', import: '⤓', extrude: '⬆', revolve: '↻', sweep: '〰', loft: '⧖', primitive: '■', fillet: '◜', chamfer: '◸', shell: '▢', pattern: '⁂', mirror: '⇋',
   transform: '✥', boolean: '∪', split: '✂', delete: '✕',
 };
 
@@ -208,6 +209,67 @@ export class Inspector {
           h('button', { class: app.pick?.type === 'faces' ? 'active' : '', onclick: () => (app.pick?.type === 'faces' ? (app.endPick(), app.refreshInspector()) : app.startFacePick(f)) }, app.pick?.type === 'faces' ? '✓ Done picking' : `⌖ Open faces (${n})`),
           n ? h('button', { onclick: () => this.set(f, 'open', undefined) }, 'Clear') : null));
         add(h('div', { class: 'hint-inline' }, 'Open faces are removed (e.g. the top of a box). With none, the solid becomes a closed hollow.'));
+        break;
+      }
+      case 'import': {
+        let fmtName = '?';
+        try { fmtName = formatOf(f.file, f.format); } catch { /* shown as error */ }
+        const embedded = /^data:/i.test(f.file || '');
+        add(h('div', { class: 'sub' }, `${fmtName === 'lazycad' ? 'LazyCAD component' : fmtName.toUpperCase()} · ${embedded ? 'embedded in the document' : f.file}`));
+        add(h('div', { class: 'btn-row' },
+          h('button', { onclick: () => app.pickImportFile(f) }, 'Replace file…'),
+          h('button', { class: app.pick?.type === 'move2pt' ? 'active' : '', onclick: () => app.startMove2pt(f), title: 'Click a point on this part, then the point it should go to' }, '⌖ Move point → point')));
+        if (fmtName === 'stl' || fmtName === 'obj') add(this.select(f, 'units', 'File units', [['mm', 'millimetres'], ['cm', 'centimetres'], ['m', 'metres'], ['in', 'inches'], ['ft', 'feet']], { def: 'mm', title: 'STL/OBJ files carry no units' }));
+        add(this.expr(f, 'scale', 'Scale', { placeholder: '1' }));
+        add(this.select(f, 'origin', 'Origin', [['file', 'As in the file'], ['center', 'Centre of bounds'], ['bottom', 'Bottom centre'], ['corner', 'Minimum corner']], { def: 'file', title: 'Which point of the part is placed at Position' }));
+        add(this.vec3(f, 'at', 'Position'), this.vec3(f, 'rotate', 'Rotate XYZ°'));
+        const ipath = resolvePath('', f.file || '');
+        const entry = [...app.importCache.entries()].find(([k]) => k === ipath || k.startsWith(`${ipath}|`))?.[1];
+        if (fmtName === 'lazycad' && entry?.kind === 'doc' && Object.keys(entry.doc.params || {}).length) {
+          add(h('div', { class: 'sub', style: 'margin-top:8px' }, 'Component parameters (blank = keep the original)'));
+          for (const [k, v] of Object.entries(entry.doc.params)) {
+            add(this.field(k, h('input', { value: f.params?.[k] ?? '', placeholder: String(v), onkeydown: (e) => e.stopPropagation(),
+              onchange: (e) => {
+                app.snapshot();
+                const ps = { ...(f.params || {}) };
+                const val = e.target.value.trim();
+                if (val) ps[k] = /^-?\d*\.?\d+$/.test(val) ? Number(val) : val; else delete ps[k];
+                if (Object.keys(ps).length) f.params = ps; else delete f.params;
+                app.changed(); app.refreshInspector();
+              } })));
+          }
+        }
+        // parts (multi-body STEP / 3MF / OBJ files)
+        const all = entry?.kind === 'mesh' ? entry.parts.map((p) => p.name) : null;
+        const shown = st?.parts || [];
+        if (all && all.length > 1) {
+          // parts are identified by index (names often repeat, e.g. eight "nut"s); names also accepted
+          const chosen = new Set();
+          if (Array.isArray(f.parts)) {
+            for (const v of f.parts) {
+              if (/^\d+$/.test(String(v))) chosen.add(Number(v));
+              else all.forEach((n, i) => { if (n === v) chosen.add(i); });
+            }
+          } else all.forEach((_, i) => chosen.add(i));
+          add(h('div', { class: 'sub', style: 'margin-top:8px' }, `Parts (${chosen.size} of ${all.length})`));
+          const box = h('div', { style: 'max-height:220px;overflow:auto' });
+          all.forEach((name, i) => {
+            const info = shown.find((p) => p.index === i) || shown.find((p) => p.name === name);
+            box.append(h('div', { class: 'part-row' },
+              h('input', { type: 'checkbox', checked: chosen.has(i), onchange: (e) => {
+                const next = new Set(chosen);
+                if (e.target.checked) next.add(i); else next.delete(i);
+                this.set(f, 'parts', next.size === all.length ? undefined : [...next].sort((a, b) => a - b));
+              } }),
+              h('span', { class: 'name', title: info?.body || '' }, `${i}: ${name}`),
+              info ? h('span', { class: `tag${info.solid ? '' : ' ref'}` }, info.solid ? 'solid' : 'ref mesh') : null));
+          });
+          add(box);
+          if ((f.mode || 'new') === 'new') add(this.bool(f, 'merge', 'Merge parts', 'Union all parts into one body instead of one body per part'));
+        } else if (shown.length) {
+          add(h('div', { class: 'stats' }, shown.map((p) => `${p.body}: ${p.solid ? 'solid' : 'reference mesh (view/measure only)'}`).join('\n')));
+        }
+        add(...modeFields());
         break;
       }
       case 'primitive': {
@@ -477,6 +539,23 @@ export class Inspector {
     const setSetting = (k, v) => { app.snapshot(); app.doc.settings = { ...settings }; if (v === undefined) delete app.doc.settings[k]; else app.doc.settings[k] = v; if (!Object.keys(app.doc.settings).length) delete app.doc.settings; app.changed(); app.refreshInspector(); };
     const numIn = (k, ph, title) => h('input', { value: settings[k] ?? '', placeholder: ph, title, onkeydown: (e) => e.stopPropagation(),
       onchange: (e) => { const v = Number(e.target.value); setSetting(k, e.target.value.trim() && v > 0 ? v : undefined); } });
+    // assembly check
+    if ((app.R?.bodies.size || 0) > 1) {
+      const li = app.lastInterference;
+      const clr = h('input', { type: 'number', min: 0, step: 'any', value: li?.clearance ?? 0, style: 'width:70px', title: 'Also report pairs closer than this (mm)', onkeydown: (e) => e.stopPropagation() });
+      const out = [h('div', { class: 'btn-row' }, h('button', { onclick: () => app.checkInterference(Number(clr.value) || 0) }, 'Check interference'),
+        h('span', { class: 'hint-inline', style: 'margin:0;align-self:center' }, 'clearance'), clr,
+        li ? h('button', { onclick: () => { app.lastInterference = null; app.vp.helperGroup.clear(); app.vp.dirty(); app.refreshInspector(); } }, 'Clear') : null)];
+      if (li) {
+        const lines = [`${li.bodies} bodies, ${li.pairs} pairs`];
+        if (!li.overlaps.length) lines.push('✓ no interference');
+        for (const o of li.overlaps) lines.push(`✗ ${o.a} ∩ ${o.b}: ${fmt(o.volume)} mm³ (≈${fmt(o.depth)} mm deep)`);
+        if (li.contacts.length) lines.push(`• ${li.contacts.length} touching / line-to-line contact${li.contacts.length === 1 ? '' : 's'}`);
+        for (const n of li.near) lines.push(`⚠ ${n.a} ↔ ${n.b}: ${fmt(n.gap)} mm gap`);
+        out.push(h('div', { class: `msg ${li.overlaps.length ? 'err' : 'ok'}`, style: 'white-space:pre-wrap' }, lines.join('\n')));
+      }
+      this.el.append(h('details', { open: !!li }, h('summary', {}, 'Assembly check'), ...out));
+    }
     this.el.append(h('details', {}, h('summary', {}, 'Document settings'),
       this.field('Name', h('input', { value: app.doc.name || '', onkeydown: (e) => e.stopPropagation(), onchange: (e) => { app.snapshot(); app.doc.name = e.target.value.trim() || undefined; app.changed(); app.refreshInspector(); } })),
       this.field('Curve tolerance', numIn('tolerance', '0.01', 'Max deviation (mm) of faceted curves from the true curve while modelling')),

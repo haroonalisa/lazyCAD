@@ -1,7 +1,7 @@
 {
   "name": "lazycad",
   "version": "1.0.0",
-  "description": "LazyCAD \u2014 parametric, constraint-based 3D CAD in the browser that Claude can drive as a skill",
+  "description": "LazyCAD — parametric, constraint-based 3D CAD in the browser that Claude can drive as a skill",
   "author": "haroonalisa",
   "homepage": "https://github.com/haroonalisa/lazyCAD#readme",
   "repository": {
@@ -39,6 +39,7 @@
   },
   "dependencies": {
     "manifold-3d": "^3.5.4",
+    "occt-import-js": "^0.0.23",
     "three": "^0.186.1"
   }
 }

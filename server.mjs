@@ -18,6 +18,9 @@ const DOC = path.resolve(arg('doc', path.join(ROOT, 'models', 'current.cad.json'
 const EMPTY = { version: 1, units: 'mm', params: {}, features: [] };
 if (!fs.existsSync(DOC)) { fs.mkdirSync(path.dirname(DOC), { recursive: true }); fs.writeFileSync(DOC, JSON.stringify(EMPTY, null, 2)); }
 
+const DOC_DIR = path.dirname(DOC);
+const MAX_UPLOAD = 200 * 1024 * 1024;
+
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.wasm': 'application/wasm', '.svg': 'image/svg+xml', '.png': 'image/png' };
 const STATIC = [
   ['/node_modules/', path.join(ROOT, 'node_modules')],
@@ -67,6 +70,34 @@ const server = http.createServer((req, res) => {
   if (p === '/api/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: true, app: 'lazycad', clients: clients.size, doc: DOC, version }));
+    return;
+  }
+  // Imported model files live next to the document (models/imports/…); paths are relative to it.
+  if (p.startsWith('/files/') && req.method === 'GET') {
+    const rel = decodeURIComponent(p.slice('/files/'.length));
+    const file = path.resolve(DOC_DIR, rel);
+    if (!file.startsWith(DOC_DIR + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) { res.writeHead(404); res.end('not found'); return; }
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-cache' });
+    fs.createReadStream(file).pipe(res);
+    return;
+  }
+  if (p === '/api/files' && req.method === 'PUT') {
+    const name = path.basename(url.searchParams.get('name') || 'model').replace(/[^\w.-]+/g, '_');
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => { size += c.length; if (size <= MAX_UPLOAD) chunks.push(c); });
+    req.on('end', () => {
+      if (size > MAX_UPLOAD) { res.writeHead(413); res.end(JSON.stringify({ ok: false, error: 'File too large' })); return; }
+      const data = Buffer.concat(chunks);
+      const dir = path.join(DOC_DIR, 'imports');
+      fs.mkdirSync(dir, { recursive: true });
+      // same name + same content → reuse; same name + different content → name_2, name_3…
+      let target = path.join(dir, name), n = 2;
+      while (fs.existsSync(target) && !fs.readFileSync(target).equals(data)) target = path.join(dir, name.replace(/(\.cad\.json|\.[^.]+)?$/, (ext) => `_${n++}${ext}`));
+      fs.writeFileSync(target, data);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, path: path.relative(DOC_DIR, target).split(path.sep).join('/') }));
+    });
     return;
   }
   if (p === '/api/doc' && req.method === 'GET') {

@@ -22,6 +22,7 @@
       <button data-cmd="new" title="New document">New</button>
       <button data-cmd="open" title="Open a .cad.json file">Open</button>
       <button data-cmd="save" title="Download the document (.cad.json)">Save</button>
+      <button data-cmd="import" title="Import STEP / IGES / STL / OBJ / 3MF or another LazyCAD model as a part (or drop files on the view)">Import</button>
       <div class="menu">
         <button title="Export">Export ▾</button>
         <div class="menu-items">
@@ -155,6 +156,7 @@
 
   <div id="modal" hidden></div>
   <input type="file" id="file-input" accept=".json,.cad.json" hidden>
+  <input type="file" id="import-input" accept=".step,.stp,.iges,.igs,.brep,.brp,.stl,.obj,.3mf,.json" multiple hidden>
   <script type="module" src="main.js"></script>
 </body>
 </html>

@@ -5,11 +5,12 @@ import Module from 'manifold-3d';
 import { evaluate, evaluateParams } from './expr.js';
 import {
   STD_PLANES, frameFromNormal, frameMatrix, toWorld, toLocal, add, sub, scale, dot, cross, norm, len,
-  rotateAxis, D2R, mul, translation, rotation, rotationAbout, mirrorMatrix, eulerDeg, identity, applyPoint,
+  rotateAxis, D2R, mul, translation, rotation, rotationAbout, mirrorMatrix, eulerDeg, identity, applyPoint, scaling,
 } from './vec.js';
 import { evaluateSketch, DEFAULT_TOLERANCE } from './sketch.js';
 import { sweepAlongPath, sweepHelix, loftSections } from './sweep.js';
 import { topology, edgeChains, selectChains, edgeBlend, shellSolid, faceNear } from './edges.js';
+import { formatOf, resolvePath, importKey, preloadImports, toSolid, UNIT_SCALE } from './importers.js';
 
 let wasmPromise = null;
 export function initKernel() {
@@ -19,7 +20,7 @@ export function initKernel() {
 
 export const BODY_COLORS = ['#8aa4c8', '#c8a36a', '#86b38a', '#c27d7d', '#9b8cc4', '#7fb7b7', '#c9b458', '#b08a6e'];
 
-export const FEATURE_TYPES = ['plane', 'sketch', 'extrude', 'revolve', 'sweep', 'loft', 'primitive', 'fillet', 'chamfer', 'shell', 'pattern', 'mirror', 'transform', 'boolean', 'split', 'delete'];
+export const FEATURE_TYPES = ['plane', 'sketch', 'import', 'extrude', 'revolve', 'sweep', 'loft', 'primitive', 'fillet', 'chamfer', 'shell', 'pattern', 'mirror', 'transform', 'boolean', 'split', 'delete'];
 
 // ---- result object ---------------------------------------------------------------------------
 
@@ -31,6 +32,7 @@ class BuildResult {
     this.sketches = new Map(); // sketch id -> SketchResult
     this.bodies = new Map();   // body id -> {id, name, manifold, color, feature}
     this.features = new Map(); // feature id -> {ok, error, warnings, tool?}
+    this.refs = new Map();     // reference-mesh id -> {id, name, positions, indices, color, feature} (imported, not solid)
     this.errors = [];
     this._arena = [];
   }
@@ -51,8 +53,18 @@ class BuildResult {
  */
 export async function rebuild(doc, opts = {}) {
   const wasm = await initKernel();
+  if ((doc.features || []).some((f) => f.type === 'import')) {
+    opts = { ...opts, imports: opts.imports || new Map() };
+    await preloadImports(doc, {
+      loadFile: opts.loadFile || (async (p) => { throw new Error(`No file loader to read "${p}"`); }),
+      cache: opts.imports, base: opts.base || '', tolerance: opts.tolerance,
+    });
+  }
   return rebuildSync(wasm, doc, opts);
 }
+
+/** True if the document (or an imported LazyCAD document) imports files. */
+export const hasImports = (doc) => (doc.features || []).some((f) => f.type === 'import');
 
 export function rebuildSync(wasm, doc, opts = {}) {
   const { Manifold, CrossSection } = wasm;
@@ -80,14 +92,14 @@ export function rebuildSync(wasm, doc, opts = {}) {
   let lastBody = null;
   let colorIdx = 0;
   const bodyMeta = doc.bodies || {};
-  const setBody = (id, manifold, feature) => {
+  const setBody = (id, manifold, feature, defaults = {}) => {
     const prev = R.bodies.get(id);
     if (prev) { track(prev.manifold); prev.manifold = manifold; prev.feature = feature; }
     else {
       const meta = bodyMeta[id] || {};
       R.bodies.set(id, {
-        id, name: meta.name || id, manifold, feature,
-        color: meta.color || BODY_COLORS[colorIdx++ % BODY_COLORS.length],
+        id, name: meta.name || defaults.name || id, manifold, feature,
+        color: meta.color || defaults.color || BODY_COLORS[colorIdx++ % BODY_COLORS.length],
         visible: meta.visible !== false,
       });
     }
@@ -157,10 +169,11 @@ export function rebuildSync(wasm, doc, opts = {}) {
   function planeFromSpec(s, ctx) {
     let f;
     if (s.face) {
-      const b = bodyOf(s.face.body);
       // The face is found from a point on it; the sketch origin is the projection of the world
       // origin onto that plane, so sketch (u, v) line up with world coordinates where possible.
-      const hit = closestFace(b.manifold, vec3(s.face.point, `${ctx}.face.point`));
+      // Reference meshes (imported, not solid) work too.
+      const ref = R.refs.get(s.face.body);
+      const hit = closestFace(ref || bodyOf(s.face.body).manifold, vec3(s.face.point, `${ctx}.face.point`));
       f = frameFromNormal(scale(hit.normal, dot(hit.point, hit.normal)), hit.normal, s.xDir ? vec3(s.xDir, 'xDir') : undefined);
     } else if (s.points) {
       const [a, b, c] = s.points.map((p, i) => vec3(p, `${ctx}.points[${i}]`));
@@ -417,6 +430,8 @@ export function rebuildSync(wasm, doc, opts = {}) {
       return { tool, targets: applyTool(f, tool) };
     },
 
+    import(f) { return importFeature(f); },
+
     fillet(f) { return blend(f, 'fillet'); },
     chamfer(f) { return blend(f, 'chamfer'); },
 
@@ -530,6 +545,106 @@ export function rebuildSync(wasm, doc, opts = {}) {
     return track(new Manifold(new wasm.Mesh({ numProp: mesh.numProp, vertProperties: mesh.vertProperties, triVerts: tv })));
   }
 
+  // ---- imported models and components ----
+  function importFeature(f) {
+    if (!f.file) throw new Error('Import needs a "file"');
+    const fmt = formatOf(f.file, f.format);
+    const path = resolvePath(opts.base || '', f.file);
+    const cache = opts.imports;
+    const entry = cache && (cache.get(importKey(path, fmt, tol)) || [...cache.entries()].find(([k]) => k === path || k.startsWith(`${path}|`))?.[1]);
+    if (!entry) throw new Error(`"${f.file}" is not loaded (rebuild with a file loader)`);
+    if (entry.kind === 'error') throw new Error(`${f.file}: ${entry.error}`);
+    const warn = [];
+
+    // Collect pieces: {name, solid (owned by the cache or tracked), mesh, color}
+    let pieces = [];
+    if (entry.kind === 'doc') {
+      if ((opts.depth || 0) > 6) throw new Error('Components nested too deeply (circular import?)');
+      const sub = JSON.parse(JSON.stringify(entry.doc));
+      sub.params = { ...sub.params };
+      for (const [k, v] of Object.entries(f.params || {})) sub.params[k] = typeof v === 'number' ? String(v) : String(num(v, `params.${k}`));
+      const SR = rebuildSync(wasm, sub, { ...opts, base: entry.base, depth: (opts.depth || 0) + 1, stopAt: undefined, drag: undefined });
+      for (const e of SR.errors) warn.push(`${f.file} › ${e.id}: ${e.message}`);
+      for (const b of SR.bodies.values()) {
+        if (b.visible === false) continue;
+        pieces.push({ name: b.name || b.id, solid: track(b.manifold.transform(identity())), color: b.color });
+      }
+      for (const r of SR.refs.values()) pieces.push({ name: r.name, solid: null, mesh: r, color: r.color });
+      SR.dispose();
+    } else {
+      entry.solids ||= entry.parts.map((p) => toSolid(wasm, p));
+      pieces = entry.parts.map((p, i) => ({ index: i, name: p.name, solid: entry.solids[i].solid, mesh: entry.solids[i].mesh, color: p.color, info: entry.solids[i].info }));
+    }
+    // part selection: indices or names
+    if (Array.isArray(f.parts)) {
+      const want = new Set(f.parts.map(String));
+      pieces = pieces.filter((p, i) => want.has(String(i)) || want.has(p.name));
+      if (!pieces.length) throw new Error('No parts left after the "parts" selection');
+    }
+    // placement: units/scale → origin → rotate → translate
+    const unitless = fmt === 'stl' || fmt === 'obj';
+    const unitScale = unitless ? (UNIT_SCALE[f.units || 'mm'] ?? (() => { throw new Error(`Unknown units "${f.units}"`); })()) : 1;
+    const k = unitScale * (f.scale !== undefined ? num(f.scale, 'scale') : 1);
+    let M = scaling([k, k, k]);
+    if (f.origin && f.origin !== 'file') {
+      const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+      for (const p of pieces) {
+        const P = p.mesh?.positions;
+        if (p.solid && !P) { const bb = p.solid.boundingBox(); for (let d = 0; d < 3; d++) { mn[d] = Math.min(mn[d], bb.min[d]); mx[d] = Math.max(mx[d], bb.max[d]); } continue; }
+        for (let i = 0; i < P.length; i += 3) for (let d = 0; d < 3; d++) { mn[d] = Math.min(mn[d], P[i + d]); mx[d] = Math.max(mx[d], P[i + d]); }
+      }
+      const c = [0, 1, 2].map((d) => (mn[d] + mx[d]) / 2);
+      if (f.origin === 'bottom') c[2] = mn[2];
+      else if (f.origin === 'corner') { c[0] = mn[0]; c[1] = mn[1]; c[2] = mn[2]; }
+      else if (f.origin !== 'center') throw new Error(`origin must be file | center | bottom | corner`);
+      M = mul(M, translation(c.map((v) => -v)));
+    }
+    if (f.rotate) M = mul(eulerDeg(vec3(f.rotate, 'rotate')), M);
+    if (f.at) M = mul(translation(vec3(f.at, 'at')), M);
+
+    const solids = [], refs = [], partsInfo = [];
+    const base = f.body || f.id;
+    for (const p of pieces) {
+      if (p.solid) solids.push({ name: p.name, index: p.index, m: track(p.solid.transform(M)), color: p.color });
+      else refs.push(p);
+    }
+    const mode = f.mode || 'new';
+    const targets = [];
+    const uniq = new Set();
+    const childId = (name) => {
+      let id = `${base}/${String(name).replace(/[^\w.-]+/g, '_') || 'part'}`, n = 2;
+      while (uniq.has(id) || (R.bodies.has(id) && mode === 'new' && R.bodies.get(id).feature !== f.id)) id = `${base}/${name}_${n++}`;
+      uniq.add(id);
+      return id;
+    };
+    if (solids.length) {
+      if (mode === 'new' && !f.merge && solids.length > 1) {
+        for (const s of solids) {
+          const id = childId(s.name);
+          setBody(id, s.m, f.id, { name: id, color: s.color });
+          targets.push(id);
+          partsInfo.push({ index: s.index, name: s.name, body: id, solid: true });
+        }
+      } else {
+        const tool = solids.length === 1 ? solids[0].m : track(Manifold.union(solids.map((s) => s.m)));
+        if (mode === 'new') { setBody(base, tool, f.id, { color: solids[0].color }); targets.push(base); }
+        else targets.push(...applyTool(f, tool));
+        solids.forEach((s) => partsInfo.push({ index: s.index, name: s.name, body: mode === 'new' ? base : targets.join(','), solid: true }));
+      }
+    }
+    for (const p of refs) {
+      const id = refs.length === 1 && !solids.length ? base : childId(p.name);
+      const P = p.mesh.positions, out = new Float32Array(P.length);
+      for (let i = 0; i < P.length; i += 3) out.set(applyPoint(M, [P[i], P[i + 1], P[i + 2]]), i);
+      const meta = bodyMeta[id] || {};
+      R.refs.set(id, { id, name: meta.name || id, positions: out, indices: p.mesh.indices, color: meta.color || p.color || '#b9a27a', visible: meta.visible !== false, feature: f.id });
+      partsInfo.push({ index: p.index, name: p.name, body: id, solid: false });
+      warn.push(`"${p.name}" is not a closed solid — imported as a reference mesh (view, measure, sketch on; no booleans)`);
+    }
+    if (!solids.length && !refs.length) throw new Error('The file contains no geometry');
+    return { targets, warnings: warn, parts: partsInfo };
+  }
+
   // Fillet / chamfer the selected edge chains of a body.
   function blend(f, kind) {
     const b = bodyOf(f.body || lastBody);
@@ -624,7 +739,7 @@ export function rebuildSync(wasm, doc, opts = {}) {
     try {
       if (!h) throw new Error(`Unknown feature type "${f.type}"`);
       const out = h(f) || {};
-      R.features.set(f.id, { ok: true, warnings: [...(out.warnings || []), ...warnings], tool: out.tool, targets: out.targets, edges: out.edges });
+      R.features.set(f.id, { ok: true, warnings: [...(out.warnings || []), ...warnings], tool: out.tool, targets: out.targets, edges: out.edges, parts: out.parts });
     } catch (e) {
       R.features.set(f.id, { ok: false, error: e.message, warnings: [] });
       R.errors.push({ id: f.id, message: e.message });
@@ -658,8 +773,9 @@ function validateSketch(s) {
 }
 
 // Closest triangle of a manifold to a point → {point, normal} (normal points outward).
+// Closest triangle of a manifold (or a raw {positions, indices} mesh) to a point.
 export function closestFace(manifold, p) {
-  const mesh = manifold.getMesh();
+  const mesh = manifold.positions ? { vertProperties: manifold.positions, triVerts: manifold.indices, numProp: 3 } : manifold.getMesh();
   const V = mesh.vertProperties, T = mesh.triVerts, np = mesh.numProp;
   let best = null, bd = Infinity;
   const v = (i) => [V[i * np], V[i * np + 1], V[i * np + 2]];

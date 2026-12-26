@@ -15,6 +15,7 @@ document format.
 - [Shell](#shell)
 - [Sweeps and lofts](#sweeps-and-lofts)
 - [Mesh hygiene](#mesh-hygiene)
+- [Imports and assemblies](#imports-and-assemblies)
 - [The browser app](#the-browser-app)
 - [CLI, renderer and server](#cli-renderer-and-server)
 - [Testing](#testing)
@@ -38,8 +39,10 @@ document format.
 ```
 
 `core/` has no DOM or Node dependencies, so the browser and the CLI evaluate a document identically.
-The only runtime dependencies are [`manifold-3d`](https://github.com/elalish/manifold) (geometry
-kernel) and [`three`](https://threejs.org) (viewport). There is no bundler: the browser loads the ES
+The runtime dependencies are [`manifold-3d`](https://github.com/elalish/manifold) (geometry
+kernel), [`three`](https://threejs.org) (viewport) and
+[`occt-import-js`](https://github.com/kovacsv/occt-import-js) (OpenCascade compiled to WebAssembly,
+LGPL-2.1, used only to read STEP / IGES / BREP and only loaded when such a file is imported). There is no bundler: the browser loads the ES
 modules directly through an import map in `app/index.html`.
 
 ## Repository layout
@@ -55,6 +58,8 @@ modules directly through an import map in `app/index.html`.
 | `core/edges.js` | Mesh topology (welding, faces, edge chains), edge selection, fillet / chamfer cutters, shell |
 | `core/sweep.js` | Mesh builders for sweeps, helices and lofts; `stitch()` and `meshToManifold()` |
 | `core/builder.js` | The scripting API (`Builder`, `SketchBuilder`) |
+| `core/importers.js` | STEP / IGES / BREP (OpenCascade via `occt-import-js`, loaded on demand), STL, OBJ, 3MF (zip + XML) parsers; mesh → solid; file preloading |
+| `core/assembly.js` | Interference, contact and clearance checks between bodies |
 | `core/report.js` | Build report (JSON and text) |
 | `core/export.js` | STL, OBJ, 3MF (stored zip), DXF, SVG |
 | `app/` | Browser UI: `main.js` (controller, undo, picking, live sync), `viewport.js`, `sketcher.js`, `inspector.js` |
@@ -259,6 +264,49 @@ the body. `decompose()` splits by **surface**, so closed cavities appear as nega
 The body is rebuilt as *(positive shells) − (flipped real cavities)*, dropping anything below 10⁻⁶ of
 the body volume. Body statistics count positive shells as **solids** and negative ones as **cavities**.
 
+## Imports and assemblies
+
+**Loading is asynchronous, rebuilding is not.** `rebuildSync` must stay synchronous because the app
+rebuilds on every keystroke. Imported files are therefore loaded up front by
+`preloadImports(doc, { loadFile, cache })`:
+1. It walks the import features (recursing into imported `.cad.json` documents, with paths resolved
+   relative to each document).
+2. It reads each file through the host's `loadFile` (the CLI uses `fs`, the browser uses `/files/…`
+   on the server; `data:` URIs are decoded in place).
+3. It parses the file and stores the result in a cache keyed by path (plus tolerance for STEP/IGES).
+The import feature looks its file up in that cache. `rebuild()` (async) preloads automatically. The
+app rebuilds immediately, notices "not loaded" errors, loads in the background and then rebuilds again.
+
+**Parsing.** All parsers return parts as triangle soups in millimetres:
+- **STEP / IGES / BREP**: `occt-import-js` reads them, tessellating with an absolute linear
+  deflection equal to the document tolerance and 0.3 rad angular deflection. Assembly transforms are
+  already applied, and names and colours are kept.
+- **3MF**: a small zip reader (stored and deflate entries via `DecompressionStream`) and an XML scan
+  handle units, components with transforms and build items.
+- **STL**: binary or ASCII, detected by size and content.
+- **OBJ**: `o` / `g` groups become parts, and polygons are fanned into triangles.
+
+**Mesh → solid** (`toSolid`):
+1. Weld vertices by position.
+2. Drop degenerate and duplicate triangles.
+3. Require every directed edge to have exactly one opposite. This means the mesh is closed and
+   consistently oriented.
+4. Build a manifold, flipping it if its volume is negative.
+Parts that fail this check become **reference meshes**: kept in `R.refs`, drawn, pickable and usable
+for face planes, but excluded from booleans and export. The solids are cached with the parsed file, so
+each rebuild only transforms them (`origin` offset, then scale, rotate and `at`).
+
+**Components.** An imported `.cad.json` is rebuilt as its own document, with parameter overrides
+evaluated in the parent and a depth guard against cycles. Copies of its visible bodies become
+`<id>/<body>` bodies in the parent.
+
+**Interference** (`core/assembly.js`):
+1. Pairs whose bounding boxes are apart are skipped.
+2. Otherwise the pair is intersected. The overlap's average depth (2·volume / area) separates real
+   interference from the micron-thin overlaps that two faceted cylinders produce in a line-to-line fit
+   (reported as contacts).
+3. Separated pairs are measured with manifold's `minGap` against the requested clearance.
+
 ## The browser app
 
 - **`main.js`** holds the document, undo / redo (JSON snapshots, committed only when something changed),
@@ -303,7 +351,9 @@ Prefer checking geometry against closed-form values over snapshot comparisons.
 
 - **Mesh kernel instead of B-rep.** manifold is small, fast, has no native build and gives
   guaranteed-valid booleans in both Node and the browser. The cost is no exact curved surfaces and no
-  STEP export, and fillets, chamfers and shell had to be reconstructed from mesh topology (above). Curves
+  STEP export, and fillets, chamfers and shell had to be reconstructed from mesh topology (above).
+  STEP *import* works by tessellating through OpenCascade, so imported parts become exact-to-tolerance
+  meshes that the rest of the kernel treats like any other body. Curves
   are faceted to a chord tolerance, and exports are rebuilt finer.
 - **No bundler or framework.** The app is plain ES modules, so the skill works anywhere Node.js does,
   and core code is shared verbatim.

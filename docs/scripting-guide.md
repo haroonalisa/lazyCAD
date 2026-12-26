@@ -15,6 +15,7 @@ method and option.
 - [Step 4: revolve, sweep and loft](#step-4-revolve-sweep-and-loft)
 - [Step 5: fillet, chamfer and shell](#step-5-fillet-chamfer-and-shell)
 - [Step 6: patterns, mirrors and booleans](#step-6-patterns-mirrors-and-booleans)
+- [Step 7: existing models and assemblies](#step-7-existing-models-and-assemblies)
 - [Verifying a model](#verifying-a-model)
 - [Modifying an existing model](#modifying-an-existing-model)
 - [Patterns for common parts](#patterns-for-common-parts)
@@ -195,6 +196,49 @@ cad.split({ body: 'case', plane: { base: 'XY', offset: 20 }, keep: 'both' });   
 
 Patterning a **feature** repeats its operation, so a pattern of a cut is more cuts. Patterning a
 **body** copies it.
+
+## Step 7: existing models and assemblies
+
+Import files with the CLI. It copies them to `models/imports/` and adds the feature:
+
+```bash
+node cli/cad.mjs import ~/Downloads/pcb.step --origin bottom
+node cli/cad.mjs info        # exact size of every imported part
+```
+
+You can also reference files directly in a script. Paths are relative to the document's folder:
+
+```js
+export default (cad) => {
+  cad.params({ wall: 2, gap: 1 });
+  cad.import({ id: 'pcb', file: 'imports/pcb.step', origin: 'bottom', at: [0, 0, 'wall + 3'] });
+
+  // design around it: the board measured 60 × 40 in `info`; add gap + wall on every side
+  const s = cad.sketch('XY');
+  s.centerRect([0, 0], 60 + 2 * (1 + 2), 40 + 2 * (1 + 2));   // gap 1 + wall 2 per side
+  cad.extrude(s, { id: 'tray', distance: 15 });
+  cad.shell({ body: 'tray', thickness: 'wall', open: [{ point: [0, 0, 15] }] });
+
+  // a purchased part as a cutting tool, and a LazyCAD part as a parametric component
+  cad.import({ file: 'imports/usb-c.step', mode: 'cut', target: 'tray', at: [33, 0, 5] });
+  cad.import({ id: 'lid', file: 'lid.cad.json', params: { w: 66, d: 46 }, at: [0, 0, 15] });
+};
+```
+
+Then check the assembly:
+
+```bash
+node cli/cad.mjs interference --clearance 0.5
+```
+
+What the output means:
+- `✗` lines are real interference.
+- Contacts are touching or line-to-line fits.
+- `⚠` lines are pairs closer than the clearance.
+
+Imported STL / OBJ files have no units, so pass `units: 'in'` (or `cm`, `m`, `ft`) when they weren't
+modelled in millimetres. A part that isn't a closed solid becomes a reference mesh. It is listed under
+`reference meshes` in the report, and you can still measure it and sketch on it.
 
 ## Verifying a model
 

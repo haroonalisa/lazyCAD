@@ -50,6 +50,11 @@ you make in the app is saved to the same file, so Claude sees it the next time i
 - *"Change the wall thickness to 3 mm and make it 10 mm taller."*
 - *"I moved the cutout in the app. Can you add a matching one on the back?"*
 - *"Give me the base sketch as a DXF for the laser cutter."*
+- *"Here's `motor.step`. Design a mount plate for it with 0.3 mm clearance around the shaft and M3
+  holes matching its mounting pattern."*
+- *"Import `old_case.stl` (it's in inches), make the walls 1 mm thicker and add a 2 mm chamfer on the
+  bottom."*
+- *"Put the lid from `lid.cad.json` on top of the box and check nothing collides."*
 
 Tips:
 - **State dimensions and what they mean**: outer vs inner, diameter vs radius, which direction. Claude

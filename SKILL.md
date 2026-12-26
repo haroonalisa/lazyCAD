@@ -1,6 +1,6 @@
 ---
 name: lazycad
-description: Design dimensionally exact, parametric 3D parts (brackets, enclosures, boxes with lids, flanges, mounts, knobs, springs, adapters, fixtures, 3D-print parts) with constrained 2D sketches, extrude/revolve/sweep/loft, fillets, chamfers, shell, booleans and patterns, then export STL/OBJ/3MF or sketch DXF/SVG. Use whenever the user asks Claude to model, design, CAD, dimension, modify or export a 3D part or a 2D profile for cutting, mentions "LazyCAD", "lazycad", "the CAD app" or "my model", or wants a printable/manufacturable file with specific measurements.
+description: Design dimensionally exact, parametric 3D parts (brackets, enclosures, boxes with lids, flanges, mounts, knobs, springs, adapters, fixtures, 3D-print parts) with constrained 2D sketches, extrude/revolve/sweep/loft, fillets, chamfers, shell, booleans and patterns; import existing STEP/IGES/STL/OBJ/3MF models to measure, modify or build around them; assemble parts and check interference; export STL/OBJ/3MF or sketch DXF/SVG. Use whenever the user asks Claude to model, design, CAD, dimension, modify, measure or export a 3D part, open/import/edit a STEP or STL file, design something that fits an existing part, check an assembly for collisions, or make a 2D profile for cutting, mentions "LazyCAD", "lazycad", "the CAD app" or "my model", or wants a printable/manufacturable file with specific measurements.
 ---
 
 # LazyCAD — parametric CAD that Claude drives
@@ -128,6 +128,8 @@ node $CAD/cli/cad.mjs sketch --sketch base --out base.dxf   # 2D profile for las
 node $CAD/cli/cad.mjs render --out view.png --views iso,front,top,right
 node $CAD/cli/cad.mjs edges --body box                  # edge chains (+ near points) for fillet/chamfer
 node $CAD/cli/cad.mjs faces --body box                  # planar faces (+ a point on each) for shell/face sketches
+node $CAD/cli/cad.mjs import <file> [--units in] [--at x,y,z]   # bring in STEP/IGES/STL/OBJ/3MF/.cad.json
+node $CAD/cli/cad.mjs interference --clearance 0.5      # assembly collisions and near-misses
 node $CAD/cli/cad.mjs history                           # backups of previous documents
 ```
 
@@ -184,6 +186,46 @@ cad.shell({ body: 'box', thickness: 2, open: [{ point: [40, 25, 30] }] }); // ho
 - **Smooth lofts**: lofts through 3+ sections are smooth by default; `startTangent` / `endTangent`
   (weights, e.g. 1) make a 2-section loft leave/arrive along the section normals; `ruled: true` gives
   straight sections.
+
+## Existing models, imports and assemblies
+
+Bring in files the user has (STEP/STP, IGES/IGS, BREP, STL, OBJ, 3MF) or other LazyCAD documents
+(`.cad.json`, as parametric components):
+
+```bash
+node $CAD/cli/cad.mjs import ~/Downloads/housing.step                 # copies to models/imports/, adds a feature, reports
+node $CAD/cli/cad.mjs import part.stl --units in --origin bottom --at 0,0,5
+node $CAD/cli/cad.mjs import other.cad.json --param w=80 --param t=3 --at 120,0,0
+node $CAD/cli/cad.mjs interference --clearance 0.5                    # collisions / contacts / near-misses
+```
+
+```js
+cad.import({ id: 'housing', file: 'imports/housing.step' });            // paths are relative to models/
+cad.import({ id: 'lid', file: 'imports/lid.stl', units: 'mm', origin: 'bottom', at: [0, 0, 'H'], rotate: [0, 0, 90] });
+cad.import({ id: 'pcb', file: 'imports/board.step', parts: [0, 3], merge: true });   // pick parts, one body
+cad.import({ id: 'bkt', file: 'bracket.cad.json', params: { w: 80 }, at: [120, 0, 0] }); // parametric component
+cad.import({ id: 'cutter', file: 'imports/knob.stl', mode: 'cut', target: 'case' }); // use as a boolean tool
+```
+
+- Each solid part becomes a **body**: single-part files use the feature id, multi-part files (STEP
+  assemblies, 3MF/OBJ objects) give `<id>/<part name>`. `info` lists them with exact size, volume and
+  genus. Treat them like any body — sketch on their faces (`{ face: { body, point } }`), `cut`/`add`
+  with `target`, fillet/chamfer/shell them, measure with `section`.
+- STEP/IGES/3MF carry units (converted to mm). **STL/OBJ have none** — ask or infer (a 0.05-wide
+  "phone case" is metres, a 2000-wide one is microns); set `units`.
+- `origin`: `file` (as stored), `center`, `bottom` (centre of the bottom face), `corner`; then
+  `rotate` (XYZ degrees) and `at` place it. Files are often modelled with odd origins — check the bbox
+  in the report after importing and place deliberately.
+- Meshes that are not closed solids (scans, broken STLs) become **reference meshes**: visible,
+  measurable, usable as sketch planes, but not in booleans or exports. The report lists them with a
+  warning; say so to the user.
+- **Assemblies**: place parts with `at`/`rotate` (compute positions from the reported bboxes, e.g.
+  put a lid's `bottom` origin at the box's top z), then run `interference`. `✗` = real overlap
+  (volume and depth reported), contacts = touching / line-to-line fits (normal for bolts in holes),
+  `⚠` = closer than `--clearance`. Fix overlaps before reporting success.
+- Designing *around* an existing part (a case for a board, a mount for a motor): import it, measure
+  it (`info`, `section`, `faces`), drive your parameters from those numbers, then check interference
+  and the clearance you intended.
 
 ## Accuracy
 

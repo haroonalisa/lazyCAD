@@ -8,6 +8,7 @@ import { solveSketch } from '../core/solver.js';
 import { rebuild, bodyStats, initKernel } from '../core/kernel.js';
 import { Builder } from '../core/builder.js';
 import { exportMeshes, meshesOf, sketchToDXF } from '../core/export.js';
+import { interference } from '../core/assembly.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 let pass = 0, fail = 0;
@@ -315,6 +316,99 @@ test('smooth loft passes through all sections', async () => {
   });
   near(stats('l').bbox.size[2], 40);
   assert.ok(stats('l').volume < stats('r').volume * 0.8, 'waisted smooth loft is smaller than the straight one');
+});
+
+// ---------------- import & assembly ----------------
+const FIX = path.join(ROOT, 'node_modules/occt-import-js/test/testfiles');
+const fsp = await import('node:fs/promises');
+const os = await import('node:os');
+async function buildIn(dir, fn) {
+  const cad = new Builder();
+  fn(cad);
+  const doc = cad.toJSON();
+  const R = await rebuild(doc, { loadFile: async (p) => new Uint8Array(await fsp.readFile(path.resolve(dir, p))) });
+  return { R, doc, stats: (id) => bodyStats(R.bodies.get(id).manifold) };
+}
+const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'lazycad-test-'));
+
+test('import STEP: solid parts, assembly placement, units', async () => {
+  const { R, stats } = await buildIn(FIX, (cad) => {
+    cad.import({ id: 'cube', file: 'cube-10x10mm/Cube 10x10.stp', origin: 'corner', at: [100, 0, 0] });
+    cad.import({ id: 'inch', file: 'cube-units/cube-in.step' });
+    cad.import({ id: 'asm', file: 'cax-if/as1-oc-214.stp' });
+  });
+  assert.equal(R.errors.length, 0, JSON.stringify(R.errors));
+  const c = stats('cube');
+  near(c.volume, 1000, 1e-6);
+  assert.deepEqual(c.bbox.min, [100, 0, 0]);
+  assert.ok(stats('inch').bbox.size[0] > 100, 'inch file converted to mm');
+  const parts = [...R.bodies.keys()].filter((k) => k.startsWith('asm/'));
+  assert.equal(parts.length, 18);
+  assert.equal(stats('asm/plate').genus, 6);
+});
+test('imported parts can be modified: face sketch cut + fillet', async () => {
+  const { R, stats } = await buildIn(FIX, (cad) => {
+    cad.import({ id: 'rc', file: 'rounded-cube/rounded-cube.step' });
+    const s = cad.sketch({ face: { body: 'rc', point: [5, 5, 10] } });
+    s.circle([5, 5], 2);
+    cad.cut(s, { distance: 'through', symmetric: true, target: 'rc' });
+    cad.fillet({ body: 'rc', edges: { z: 0 }, radius: 0.5 });
+  });
+  assert.equal(R.errors.length, 0, JSON.stringify(R.errors));
+  assert.equal(stats('rc').genus, 1);
+  assert.ok(R.features.get('fillet1').edges >= 1);
+});
+test('STL / OBJ / 3MF round-trip, units, origin, open mesh → reference', async () => {
+  const { R: R0 } = await build((cad) => { cad.box({ id: 'b', size: [10, 20, 30] }); cad.cylinder({ id: 'hole', r: 3, h: 40, at: [5, 10, -5], mode: 'cut', target: 'b' }); });
+  const bodies = [...R0.bodies.values()];
+  await fsp.writeFile(path.join(tmp, 'p.stl'), exportMeshes(bodies, 'stl'));
+  await fsp.writeFile(path.join(tmp, 'p.obj'), exportMeshes(bodies, 'obj'));
+  await fsp.writeFile(path.join(tmp, 'p.3mf'), exportMeshes(bodies, '3mf'));
+  const v0 = bodyStats(bodies[0].manifold).volume;
+  const stl = await fsp.readFile(path.join(tmp, 'p.stl'));
+  const n = stl.readUInt32LE(80) - 1, open = Buffer.from(stl.subarray(0, 84 + n * 50));
+  open.writeUInt32LE(n, 80);
+  await fsp.writeFile(path.join(tmp, 'open.stl'), open);
+  const { R, stats } = await buildIn(tmp, (cad) => {
+    cad.import({ id: 's', file: 'p.stl' });
+    cad.import({ id: 'o', file: 'p.obj', at: [50, 0, 0] });
+    cad.import({ id: 'm', file: 'p.3mf', at: [100, 0, 0] });
+    cad.import({ id: 'cm', file: 'p.stl', units: 'cm', origin: 'bottom', at: [0, 100, 0] });
+    cad.import({ id: 'open', file: 'open.stl' });
+  });
+  for (const id of ['s', 'o', 'm']) near(stats(id).volume, v0, 1e-5);
+  const cm = stats('cm');
+  near(cm.volume, v0 * 1000, 1e-5);
+  assert.deepEqual([cm.bbox.min[2], (cm.bbox.min[0] + cm.bbox.max[0]) / 2], [0, 0]);
+  assert.ok(R.refs.has('open') && !R.bodies.has('open'));
+  assert.ok(R.features.get('open').warnings.some((w) => /reference mesh/.test(w)));
+});
+test('LazyCAD document as a component with parameter overrides', async () => {
+  const sub = new Builder();
+  sub.params({ w: 20, h: 5 });
+  const s = sub.sketch('XY'); const r = s.rect([0, 0], [20, 10]); s.fix(r.bl, [0, 0]); s.length(r.bottom, 'w');
+  sub.extrude(s, { id: 'plate', distance: 'h' });
+  await fsp.writeFile(path.join(tmp, 'plate.cad.json'), JSON.stringify(sub.toJSON()));
+  const { R, stats } = await buildIn(tmp, (cad) => {
+    cad.import({ id: 'a', file: 'plate.cad.json' });
+    cad.import({ id: 'b', file: 'plate.cad.json', params: { w: 50, h: 2 }, at: [0, 20, 0] });
+  });
+  assert.equal(R.errors.length, 0, JSON.stringify(R.errors));
+  near(stats('a').volume, 20 * 10 * 5);
+  near(stats('b').volume, 50 * 10 * 2);
+});
+test('interference: real overlap vs line-to-line contact vs clearance', async () => {
+  const { R } = await build((cad) => {
+    cad.box({ id: 'a', size: [10, 10, 10] });
+    cad.box({ id: 'b', size: [10, 10, 10], at: [9, 0, 0] });      // 1 mm interference
+    cad.box({ id: 'c', size: [10, 10, 10], at: [0, 10, 0] });     // touching a
+    cad.box({ id: 'd', size: [10, 10, 10], at: [0, -10.3, 0] });  // 0.3 mm gap to a
+  });
+  const res = interference(R, { clearance: 0.5 });
+  assert.deepEqual(res.overlaps.map((o) => [o.a, o.b]), [['a', 'b']]);
+  near(res.overlaps[0].volume, 100);
+  assert.ok(res.contacts.some((c) => c.a === 'a' && c.b === 'c'));
+  assert.ok(res.near.some((x) => x.a === 'a' && x.b === 'd' && Math.abs(x.gap - 0.3) < 1e-6));
 });
 
 // ---------------- export ----------------

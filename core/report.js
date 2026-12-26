@@ -32,9 +32,15 @@ export function buildReport(doc, R) {
     }
     if (st.targets) item.bodies = st.targets;
     if (st.edges !== undefined) item.edges = st.edges;
+    if (st.parts) item.parts = st.parts;
     rep.features.push(item);
   }
-  for (const b of R.bodies.values()) rep.bodies.push({ id: b.id, name: b.name, visible: b.visible, ...bodyStats(b.manifold) });
+  for (const b of R.bodies.values()) rep.bodies.push({ id: b.id, name: b.name, visible: b.visible, feature: b.feature, ...bodyStats(b.manifold) });
+  rep.references = [...(R.refs?.values() || [])].map((r) => {
+    const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < r.positions.length; i += 3) for (let k = 0; k < 3; k++) { mn[k] = Math.min(mn[k], r.positions[i + k]); mx[k] = Math.max(mx[k], r.positions[i + k]); }
+    return { id: r.id, feature: r.feature, triangles: r.indices.length / 3, bbox: { min: mn.map(round), max: mx.map(round), size: mx.map((v, k) => round(v - mn[k])) } };
+  });
   rep.errors = R.errors;
   return rep;
 }
@@ -59,7 +65,8 @@ export function reportText(rep) {
       if (f.referenceDims) s += ` ref=${JSON.stringify(f.referenceDims)}`;
     }
     if (f.edges !== undefined) s += ` ${f.edges} edge chain${f.edges === 1 ? '' : 's'}`;
-    if (f.bodies) s += ` → ${f.bodies.join(', ')}`;
+    if (f.parts) s += ` ${f.parts.length} part${f.parts.length === 1 ? '' : 's'}${f.parts.some((p) => !p.solid) ? ` (${f.parts.filter((p) => !p.solid).length} reference mesh)` : ''}`;
+    if (f.bodies?.length) s += ` → ${f.bodies.join(', ')}`;
     if (f.error) s += `\n      ERROR: ${f.error}`;
     for (const w of f.warnings || []) s += `\n      warning: ${w}`;
     L.push(s);
@@ -70,6 +77,10 @@ export function reportText(rep) {
     if (b.empty) { L.push(`  ${b.id}: EMPTY`); continue; }
     L.push(`  ${b.id}${b.name !== b.id ? ` "${b.name}"` : ''}${b.visible === false ? ' [hidden]' : ''}: size ${b.bbox.size.map(fmt).join(' × ')} mm, bbox min [${b.bbox.min.map(fmt).join(', ')}] max [${b.bbox.max.map(fmt).join(', ')}]`);
     L.push(`      volume ${fmt(b.volume)} mm³, area ${fmt(b.surfaceArea)} mm², centroid [${(b.centroid || []).map(fmt).join(', ')}], solids ${b.components}${b.cavities ? `, ${b.cavities} closed internal cavit${b.cavities === 1 ? 'y' : 'ies'}` : ''}, genus ${b.genus}, ${b.triangles} tris`);
+  }
+  if (rep.references?.length) {
+    L.push('reference meshes (imported, not closed solids — view/measure only):');
+    for (const r of rep.references) L.push(`  ${r.id}: size ${r.bbox.size.map(fmt).join(' × ')} mm, bbox min [${r.bbox.min.map(fmt).join(', ')}] max [${r.bbox.max.map(fmt).join(', ')}], ${r.triangles} tris`);
   }
   return L.join('\n');
 }

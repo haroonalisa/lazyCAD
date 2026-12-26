@@ -254,6 +254,9 @@ export class Builder {
   feature(id) { return this.doc.features.find((f) => f.id === id); }
   remove(id) { this.doc.features = this.doc.features.filter((f) => f.id !== id); }
 
+  // Import a STEP/IGES/BREP/STL/OBJ/3MF file or another LazyCAD document (.cad.json) as a part.
+  import(opts) { return this._add('import', 'import', typeof opts === 'string' ? { file: opts } : opts); }
+  importModel(opts) { return this.import(opts); }
   extrude(sketch, opts = {}) { return this._add('extrude', 'extrude', { sketch, ...opts }); }
   cut(sketch, opts = {}) { return this._add('extrude', 'cut', { sketch, mode: 'cut', ...opts }); }
   revolve(sketch, opts = {}) { return this._add('revolve', 'revolve', { sketch, ...opts }); }

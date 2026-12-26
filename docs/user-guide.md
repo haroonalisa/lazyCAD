@@ -12,6 +12,7 @@ This guide covers the browser app. For building models from code, see the
 - [Solid features](#solid-features)
 - [Fillet, chamfer and shell](#fillet-chamfer-and-shell)
 - [Modify features](#modify-features)
+- [Importing models and assemblies](#importing-models-and-assemblies)
 - [The timeline](#the-timeline)
 - [Measuring](#measuring)
 - [Saving and exporting](#saving-and-exporting)
@@ -35,7 +36,7 @@ document is then kept in your browser's local storage instead.
 
 | Area | What it holds |
 |---|---|
-| **Top bar** | File (New, Open, Save, Export ▾), Undo / Redo, and the feature tools: Sketch, Extrude, Revolve, Sweep, Loft, Fillet, Chamfer, Shell, Solid ▾ (box, cylinder, cone, sphere, torus), Modify ▾ (pattern, mirror, move / rotate, boolean, split), Plane, Measure |
+| **Top bar** | File (New, Open, Save, Import, Export ▾), Undo / Redo, and the feature tools: Sketch, Extrude, Revolve, Sweep, Loft, Fillet, Chamfer, Shell, Solid ▾ (box, cylinder, cone, sphere, torus), Modify ▾ (pattern, mirror, move / rotate, boolean, split), Plane, Measure |
 | **Left: Parameters** | Named values and formulas used anywhere in the model |
 | **Left: Timeline** | The ordered list of planes, sketches and features, which is the model's history |
 | **Left: Bodies** | Every solid, with visibility (which also controls export), colour and volume |
@@ -331,6 +332,51 @@ Order matters as in any CAD:
 | **Boolean** | Union / subtract / intersect between bodies |
 | **Split** | Cuts a body with a plane, keeping the front side, the back side, or both as two bodies |
 
+## Importing models and assemblies
+
+Press **Import**, or **drag files onto the 3D view**, to bring in existing designs:
+
+| Format | Notes |
+|---|---|
+| **STEP** (`.step`, `.stp`), **IGES** (`.iges`, `.igs`), **BREP** | Read with OpenCascade. Assemblies keep their structure, part names and colours, and units are converted to mm |
+| **STL** (binary / ASCII), **OBJ** | No units in the file. Choose *File units* in the editor (mm by default) |
+| **3MF** | Units and multiple objects are supported |
+| **LazyCAD** (`.cad.json`) | Inserted as a **parametric component**. Its parameters can be overridden per copy |
+
+How imported files are handled:
+- Files are uploaded to `imports/` next to the document, and the document refers to them by relative
+  path. Without the server, files under 15 MB are embedded in the document instead.
+- The import appears in the timeline like any feature, and its editor offers:
+  - **Replace file…**: swap in a new revision. Features built on top are rebuilt.
+  - **File units / Scale**.
+  - **Origin**: which point of the part sits at *Position*. The choices are *as in the file*, the
+    centre of its bounds, its bottom centre, or its minimum corner.
+  - **Position** and **Rotate XYZ°**.
+  - **⌖ Move point → point**: click a point on the part (vertices snap), then the point it should go
+    to, for example a hole on another part. This is the quickest way to mate parts.
+  - **Parts**: tick which parts of a multi-part file to bring in. **Merge parts** makes them one body.
+  - **Component parameters** for LazyCAD components.
+  - **Operation**: *New body* by default. *Join*, *Cut* and *Intersect* use the imported shape as a
+    tool, for example to subtract a purchased part from your housing.
+
+**Working with imported parts.** Every closed part becomes a normal body. You can measure it, sketch on
+its faces, cut and join it, fillet or chamfer its edges, shell it, pattern or mirror it, and export it.
+Multi-part files are grouped in the Bodies panel. Click a group to collapse it, and use its checkbox to
+show or hide all of its parts.
+
+**Reference meshes.** Meshes that are not closed solids, such as 3D scans or broken STLs, are imported
+as **reference meshes**. They are drawn slightly translucent and labelled *ref mesh*. You can view them,
+measure them and sketch on their faces, but they take no part in booleans or exports. The import shows
+a warning when this happens.
+
+**Assembly check.** With two or more bodies, the overview panel (nothing selected) has an **Assembly
+check**. Set an optional *clearance* and press **Check interference**:
+- ✗ **Interference**: real overlapping volume. The volume and depth are listed, and the overlap is
+  drawn in red in the view.
+- • **Contacts**: touching faces and line-to-line fits such as a bolt in a hole of the same diameter.
+  These are normal and not shown in red.
+- ⚠ **Near**: pairs closer than the clearance you set.
+
 ## The timeline
 
 The timeline is the model's history, evaluated top to bottom. Hover an item for its actions:
@@ -348,7 +394,8 @@ or Claude.
 
 ## Measuring
 
-Press **Measure** (`M`) and click two points on the model. Vertices within a few pixels snap. The
+Press **Measure** (`M`) and click two points on the model, including imported parts and reference
+meshes. Vertices within a few pixels snap. The
 inspector shows:
 - the distance,
 - Δx, Δy and Δz,

@@ -196,3 +196,13 @@ summary { cursor: pointer; color: var(--muted); font-size: 12px; }
   #right { width: 250px; }
 }
 #sketch-toolbar[hidden] { display: none; }
+#viewport.drop::after {
+  content: 'Drop STEP / IGES / STL / OBJ / 3MF / .cad.json to import'; position: absolute; inset: 12px; z-index: 50;
+  display: flex; align-items: center; justify-content: center; border: 2px dashed var(--accent); border-radius: 12px;
+  background: color-mix(in srgb, var(--accent) 10%, transparent); color: var(--accent); font-weight: 600; pointer-events: none;
+}
+.part-row { display: flex; align-items: center; gap: 6px; font-size: 12px; padding: 1px 0; }
+.part-row .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.part-row .tag { font-size: 10px; padding: 0 5px; border-radius: 8px; border: 1px solid var(--border); color: var(--muted); }
+.part-row .tag.ref { color: var(--warn); border-color: var(--warn); }
+#bodies { max-height: 34vh; overflow: auto; }

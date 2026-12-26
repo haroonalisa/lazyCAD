@@ -11,6 +11,8 @@ import { buildReport, reportText } from '../core/report.js';
 import { exportMeshes, meshesOf, sketchToDXF, sketchToSVG } from '../core/export.js';
 import { renderPNG } from './render.mjs';
 import { topology, edgeChains } from '../core/edges.js';
+import { formatOf, IMPORT_EXTENSIONS } from '../core/importers.js';
+import { interference, interferenceText } from '../core/assembly.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DEFAULT_DOC = path.join(ROOT, 'models', 'current.cad.json');
@@ -34,6 +36,12 @@ const HELP = `LazyCAD — parametric 3D CAD CLI (units: mm, angles: degrees)
   section [doc] --axis x|y|z --at <value> [--body id] [--svg out.svg]   cross-section area & bounds
   sketch [doc] --sketch <id> --out <file.svg|file.dxf>              export a sketch as 2D
   set [doc] name=expr ...                 change parameters, rebuild, save, report
+  import <file> [--doc d] [--id x] [--units mm|cm|m|in|ft] [--scale s] [--at x,y,z] [--rotate rx,ry,rz]
+         [--origin file|center|bottom|corner] [--mode new|add|cut|intersect] [--target body] [--merge]
+         [--param name=value ...]     add a STEP/IGES/BREP/STL/OBJ/3MF file or another .cad.json as a part
+                                      (copied to models/imports/; paths are relative to the document)
+  interference [doc] [--clearance mm] [--contact mm] [--body a,b,…] [--json]
+                                      interference, touching contacts and near-misses between bodies
   history [doc]                           list backups in models/.history
 
 The live document (models/current.cad.json) is watched by the app server (node server.mjs);
@@ -46,16 +54,26 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a.startsWith('--')) {
       const k = a.slice(2);
-      if (i + 1 < argv.length && !argv[i + 1].startsWith('--')) opt[k] = argv[++i];
-      else opt[k] = true;
+      const v = i + 1 < argv.length && !argv[i + 1].startsWith('--') ? argv[++i] : true;
+      opt[k] = k in opt ? [].concat(opt[k], v) : v; // repeated flags collect into a list
     } else pos.push(a);
   }
   return { pos, opt };
 }
 
+// Imported files are resolved relative to the document's folder.
+let DOC_DIR = path.dirname(DEFAULT_DOC);
+const importCache = new Map();
+const rb = (doc, extra = {}) => rebuild(doc, {
+  ...extra,
+  imports: importCache,
+  loadFile: async (p) => new Uint8Array(await fs.promises.readFile(path.resolve(DOC_DIR, p))),
+});
+
 const readDoc = (file) => {
   const p = path.resolve(file || DEFAULT_DOC);
   if (!fs.existsSync(p)) throw new Error(`No document at ${p}`);
+  DOC_DIR = path.dirname(p);
   return { doc: JSON.parse(fs.readFileSync(p, 'utf8')), file: p };
 };
 
@@ -129,8 +147,9 @@ async function main() {
     if (!pos[0]) throw new Error('build needs a script (.js) or model (.json)');
     const out = path.resolve(opt.out || DEFAULT_DOC);
     opt.out = out;
+    DOC_DIR = path.dirname(out);
     const doc = await loadInput(pos[0], opt);
-    const R = await rebuild(doc, { tolerance: opt.tolerance ? Number(opt.tolerance) : undefined });
+    const R = await rb(doc, { tolerance: opt.tolerance ? Number(opt.tolerance) : undefined });
     const rep = buildReport(doc, R);
     if (!opt['no-save']) {
       const b = opt.append ? null : backup(out);
@@ -139,7 +158,7 @@ async function main() {
       if (b) rep.backup = b;
     }
     if (opt.stl || opt.obj || opt['3mf']) {
-      const RX = await rebuild(JSON.parse(JSON.stringify(doc)), { tolerance: exportTolerance(doc, opt) });
+      const RX = await rb(JSON.parse(JSON.stringify(doc)), { tolerance: exportTolerance(doc, opt) });
       if (opt.stl) rep.stl = await exportTo(RX, opt.stl, 'stl', opt);
       if (opt.obj) rep.obj = await exportTo(RX, opt.obj, 'obj', opt);
       if (opt['3mf']) rep['3mf'] = await exportTo(RX, opt['3mf'], '3mf', opt);
@@ -155,7 +174,7 @@ async function main() {
 
   if (cmd === 'info') {
     const { doc } = readDoc(pos[0]);
-    const R = await rebuild(doc, { tolerance: opt.tolerance ? Number(opt.tolerance) : undefined });
+    const R = await rb(doc, { tolerance: opt.tolerance ? Number(opt.tolerance) : undefined });
     print(buildReport(doc, R), opt);
     R.dispose();
     return;
@@ -170,7 +189,7 @@ async function main() {
       doc.params ||= {};
       doc.params[kv.slice(0, i).trim()] = kv.slice(i + 1).trim();
     }
-    const R = await rebuild(doc, { tolerance: opt.tolerance ? Number(opt.tolerance) : undefined });
+    const R = await rb(doc, { tolerance: opt.tolerance ? Number(opt.tolerance) : undefined });
     writeDoc(file, doc);
     const rep = buildReport(doc, R);
     rep.saved = file;
@@ -181,7 +200,7 @@ async function main() {
 
   if (cmd === 'render') {
     const { doc } = readDoc(pos[0]);
-    const R = await rebuild(doc, { tolerance: opt.tolerance ? Number(opt.tolerance) : undefined });
+    const R = await rb(doc, { tolerance: opt.tolerance ? Number(opt.tolerance) : undefined });
     const file = renderTo(R, opt.out || 'preview.png', opt);
     console.log(`rendered ${file}`);
     R.dispose();
@@ -190,7 +209,7 @@ async function main() {
 
   if (cmd === 'export') {
     const { doc } = readDoc(pos[0]);
-    const R = await rebuild(doc, { tolerance: exportTolerance(doc, opt) });
+    const R = await rb(doc, { tolerance: exportTolerance(doc, opt) });
     if (!R.bodies.size) throw new Error('Nothing to export: the model has no bodies');
     const file = opt.out || `model.${opt.format || 'stl'}`;
     await exportTo(R, file, opt.format, opt);
@@ -201,7 +220,7 @@ async function main() {
 
   if (cmd === 'section') {
     const { doc } = readDoc(pos[0]);
-    const R = await rebuild(doc, { tolerance: opt.tolerance ? Number(opt.tolerance) : undefined });
+    const R = await rb(doc, { tolerance: opt.tolerance ? Number(opt.tolerance) : undefined });
     const axis = (opt.axis || 'z').toLowerCase(), at = Number(opt.at ?? 0);
     const out = [];
     for (const b of bodiesFor(R, opt)) {
@@ -228,7 +247,7 @@ async function main() {
 
   if (cmd === 'sketch') {
     const { doc } = readDoc(pos[0]);
-    const R = await rebuild(doc, { tolerance: opt.tolerance ? Number(opt.tolerance) : undefined });
+    const R = await rb(doc, { tolerance: opt.tolerance ? Number(opt.tolerance) : undefined });
     const sk = R.sketches.get(opt.sketch);
     if (!sk) throw new Error(`No sketch "${opt.sketch}" (have: ${[...R.sketches.keys()].join(', ')})`);
     const file = opt.out || `${opt.sketch}.svg`;
@@ -240,7 +259,7 @@ async function main() {
 
   if (cmd === 'edges' || cmd === 'faces') {
     const { doc } = readDoc(pos[0]);
-    const R = await rebuild(doc, { tolerance: opt.tolerance ? Number(opt.tolerance) : undefined });
+    const R = await rb(doc, { tolerance: opt.tolerance ? Number(opt.tolerance) : undefined });
     const r3 = (v) => Math.round(v * 1000) / 1000;
     const out = {};
     for (const b of bodiesFor(R, opt)) {
@@ -272,6 +291,56 @@ async function main() {
       }
     }
     R.dispose();
+    return;
+  }
+
+  if (cmd === 'import') {
+    const src = pos[0];
+    if (!src || !fs.existsSync(src)) throw new Error(`import needs an existing file (${IMPORT_EXTENSIONS.map((e) => `.${e}`).join(' ')})`);
+    const { doc, file } = readDoc(opt.doc);
+    formatOf(src); // validates the extension
+    // keep imported files next to the document so the model stays self-contained
+    const abs = path.resolve(src);
+    let rel = path.relative(DOC_DIR, abs);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+      const dir = path.join(DOC_DIR, 'imports');
+      fs.mkdirSync(dir, { recursive: true });
+      let name = path.basename(abs), target = path.join(dir, name), n = 2;
+      while (fs.existsSync(target) && !fs.readFileSync(target).equals(fs.readFileSync(abs))) target = path.join(dir, name.replace(/(\.[^.]+(\.json)?)$/, `_${n++}$1`));
+      fs.copyFileSync(abs, target);
+      rel = path.relative(DOC_DIR, target);
+    }
+    rel = rel.split(path.sep).join('/');
+    const used = new Set(doc.features.map((f) => f.id));
+    let id = opt.id || path.basename(rel).replace(/\.cad\.json$|\.[^.]+$/, '').replace(/[^\w-]+/g, '_').replace(/^(\d)/, '_$1') || 'import';
+    if (!opt.id) { const b = id; let n = 2; while (used.has(id)) id = `${b}${n++}`; }
+    else if (used.has(id)) throw new Error(`Feature id "${id}" already exists`);
+    const vec = (v) => String(v).split(',').map((x) => (Number.isFinite(Number(x)) ? Number(x) : x.trim()));
+    const f = { id, type: 'import', file: rel };
+    for (const k of ['units', 'origin', 'mode', 'target', 'body', 'format']) if (opt[k] && opt[k] !== true) f[k] = opt[k];
+    if (opt.scale) f.scale = Number(opt.scale) || opt.scale;
+    if (opt.at) f.at = vec(opt.at);
+    if (opt.rotate) f.rotate = vec(opt.rotate);
+    if (opt.merge) f.merge = true;
+    if (opt.param) for (const kv of [].concat(opt.param)) { const i = kv.indexOf('='); f.params = { ...f.params, [kv.slice(0, i)]: kv.slice(i + 1) }; }
+    doc.features.push(f);
+    const R = await rb(doc, { tolerance: opt.tolerance ? Number(opt.tolerance) : undefined });
+    const rep = buildReport(doc, R);
+    if (!opt['no-save']) { backup(file); writeDoc(file, doc); rep.saved = file; }
+    print(rep, opt);
+    R.dispose();
+    process.exitCode = rep.ok ? 0 : 2;
+    return;
+  }
+
+  if (cmd === 'interference') {
+    const { doc } = readDoc(pos[0]);
+    const R = await rb(doc, { tolerance: opt.tolerance ? Number(opt.tolerance) : undefined });
+    const clearance = Number(opt.clearance || 0);
+    const res = interference(R, { clearance, contactDepth: opt.contact !== undefined ? Number(opt.contact) : undefined, bodies: opt.body ? String(opt.body).split(',') : undefined });
+    console.log(opt.json ? JSON.stringify(res, null, 2) : interferenceText(res, clearance));
+    R.dispose();
+    process.exitCode = res.overlaps.length ? 3 : 0;
     return;
   }
 

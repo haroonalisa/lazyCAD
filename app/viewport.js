@@ -150,7 +150,7 @@ export class Viewport {
   showOriginPlanes(on) { for (const p of this.originPlanes) p.visible = on; this.dirty(); }
 
   // ---- bodies ----
-  setBodies(bodies, { highlight } = {}) {
+  setBodies(bodies, { highlight, refs = [] } = {}) {
     for (const c of this.bodyGroup.children) { c.geometry?.dispose(); c.children.forEach((k) => k.geometry?.dispose()); }
     this.bodyGroup.clear();
     for (const b of bodies) {
@@ -173,6 +173,23 @@ export class Viewport {
       edges.raycast = () => {};
       m.add(edges);
       if (highlight === b.id) mat.emissive = new THREE.Color(0x203060);
+      this.bodyGroup.add(m);
+    }
+    // Reference meshes (imported, not closed solids): shown slightly translucent, still pickable.
+    for (const r of refs) {
+      if (r.visible === false) continue;
+      const P = r.positions, T = r.indices;
+      const pos = new Float32Array(T.length * 3);
+      for (let i = 0; i < T.length; i++) { const v = T[i] * 3; pos[i * 3] = P[v]; pos[i * 3 + 1] = P[v + 1]; pos[i * 3 + 2] = P[v + 2]; }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      g.computeVertexNormals();
+      const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({
+        color: new THREE.Color(r.color), metalness: 0, roughness: 0.8, flatShading: true, side: THREE.DoubleSide,
+        transparent: true, opacity: 0.75, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
+      }));
+      m.userData.body = r.id;
+      m.userData.ref = true;
       this.bodyGroup.add(m);
     }
     this.dirty();
